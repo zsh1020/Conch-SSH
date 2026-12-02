@@ -35,7 +35,7 @@
 
       <!-- 文件面板列（仅在有标签且当前非串口会话时显示，全高度） -->
       <div v-if="showFilePanel" class="file-column" :style="{ width: filePanelWidth + 'px' }">
-        <template v-for="tab in tabsStore.tabs" :key="tab.connId + '-fm'">
+        <template v-for="tab in tabsStore.tabs" :key="tab.tabId + '-fm'">
           <div v-if="tab.kind !== 'serial'" v-show="tab.connId === tabsStore.activeConnId" class="file-column-slot">
             <FileManager :conn-id="tab.connId" />
           </div>
@@ -91,7 +91,7 @@
             </div>
           </div>
 
-          <template v-for="tab in tabsStore.tabs" :key="tab.connId">
+          <template v-for="tab in tabsStore.tabs" :key="tab.tabId">
             <div
               class="tab-session"
               :class="{ active: tab.connId === tabsStore.activeConnId }"

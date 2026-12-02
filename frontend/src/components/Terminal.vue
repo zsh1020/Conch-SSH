@@ -375,6 +375,8 @@ let fitAddon: FitAddon | null = null
 let searchAddon: SearchAddon | null = null
 let resizeObserver: ResizeObserver | null = null
 let trackTimer: ReturnType<typeof setTimeout> | null = null
+// 冷却标志：忽略初始 SSH 握手 / shell prompt 的输出，避免误标新输出
+let trackNewOutput = false
 
 // ─── 写入背压（防止后台 rAF 暂停时 xterm writeBuffer 无限增长） ──────────────
 // xterm.js v6 的 term.write() 把数据 push 到内部 _writeBuffer，依赖 rAF 异步消费。
@@ -811,6 +813,71 @@ function scrollToBottom() {
 
 // ─── Lifecycle ────────────────────────────────────────────────────────────────
 
+// ─── 终端事件绑定（重连换 connId 时重新绑定，组件与缓冲区保持不动） ──────────
+let boundConnId = ''
+
+function onTerminalOutput(b64: string) {
+  if (!term) return
+  // 背压检查：in-flight 字节数过高时直接丢弃，避免后台 rAF 暂停时内存爆炸
+  if (pendingBytes >= MAX_PENDING_BYTES) {
+    if (!lossNoticeShown) {
+      lossNoticeShown = true
+      term.write('\r\n\x1b[33m[conch] 终端缓冲区过载，已丢弃部分输出以保护内存\x1b[0m\r\n')
+    }
+    return
+  }
+  let bytes: Uint8Array | null = null
+  try {
+    bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+  } catch {
+    writeToTerminal(_encoder.encode(b64))
+    return
+  }
+  // 非活跃 tab 且冷却期结束、且确有"可见"输出时才标记新输出
+  if (
+    trackNewOutput &&
+    tabsStore.activeConnId !== props.connId &&
+    hasVisibleOutput(bytes)
+  ) {
+    tabsStore.markNewOutput(props.connId)
+  }
+  // 在送入 zsentry 之前先做高亮处理（仅在非 ZMODEM 传输状态）
+  let outBytes = bytes
+  if (!zmodemActive.value) {
+    try {
+      outBytes = applyHighlightRules(bytes)
+    } catch (e) {
+      console.error('[gssh-hl] error:', e)
+    }
+  }
+  try {
+    zsentry!.consume(outBytes as unknown as number[])
+  } catch {
+    writeToTerminal(outBytes)
+  }
+}
+
+function onTerminalClosed() {
+  term?.write('\r\n\x1b[31m[Connection closed]\x1b[0m\r\n')
+  // 若 tab 已标记为重连中（programmatic/auto reconnect），跳过断线遮罩
+  const tab = tabsStore.tabs.find(t => t.connId === props.connId)
+  if (tab?.status === 'connecting' || tab?.status === 'reconnecting') return
+  disconnected.value = true
+  emit('closed')
+}
+
+function bindTerminalEvents(connId: string) {
+  if (boundConnId) {
+    EventsOff(`terminal:output:${boundConnId}`)
+    EventsOff(`terminal:closed:${boundConnId}`)
+  }
+  boundConnId = connId
+  EventsOn(`terminal:output:${connId}`, onTerminalOutput)
+  EventsOn(`terminal:closed:${connId}`, onTerminalClosed)
+  // 通知 Go 端前端已就绪，flush 在此之前缓冲的输出（如 Last login / MOTD）
+  TerminalReady(connId).catch(() => {})
+}
+
 onMounted(async () => {
   if (!containerRef.value) return
 
@@ -897,62 +964,9 @@ onMounted(async () => {
     if (sel) navigator.clipboard.writeText(sel).catch(() => {})
   })
 
-  // 冷却标志：忽略初始 SSH 握手 / shell prompt 的输出，避免误标
-  let trackNewOutput = false
   trackTimer = setTimeout(() => { trackNewOutput = true }, 150)
 
-  EventsOn(`terminal:output:${props.connId}`, (b64: string) => {
-    if (!term) return
-    // 背压检查：in-flight 字节数过高时直接丢弃，避免后台 rAF 暂停时内存爆炸
-    if (pendingBytes >= MAX_PENDING_BYTES) {
-      if (!lossNoticeShown) {
-        lossNoticeShown = true
-        term.write('\r\n\x1b[33m[conch] 终端缓冲区过载，已丢弃部分输出以保护内存\x1b[0m\r\n')
-      }
-      return
-    }
-    let bytes: Uint8Array | null = null
-    try {
-      bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
-    } catch {
-      writeToTerminal(_encoder.encode(b64))
-      return
-    }
-    // 非活跃 tab 且冷却期结束、且确有"可见"输出时才标记新输出
-    if (
-      trackNewOutput &&
-      tabsStore.activeConnId !== props.connId &&
-      hasVisibleOutput(bytes)
-    ) {
-      tabsStore.markNewOutput(props.connId)
-    }
-    // 在送入 zsentry 之前先做高亮处理（仅在非 ZMODEM 传输状态）
-    let outBytes = bytes
-    if (!zmodemActive.value) {
-      try {
-        outBytes = applyHighlightRules(bytes)
-      } catch (e) {
-        console.error('[gssh-hl] error:', e)
-      }
-    }
-    try {
-      zsentry!.consume(outBytes as unknown as number[])
-    } catch {
-      writeToTerminal(outBytes)
-    }
-  })
-
-  EventsOn(`terminal:closed:${props.connId}`, () => {
-    term?.write('\r\n\x1b[31m[Connection closed]\x1b[0m\r\n')
-    // 若 tab 已标记为重连中（programmatic/auto reconnect），跳过断线遮罩
-    const tab = tabsStore.tabs.find(t => t.connId === props.connId)
-    if (tab?.status === 'connecting' || tab?.status === 'reconnecting') return
-    disconnected.value = true
-    emit('closed')
-  })
-
-  // 通知 Go 端前端已就绪，flush 在此之前缓冲的输出（如 Last login / MOTD）
-  TerminalReady(props.connId).catch(() => {})
+  bindTerminalEvents(props.connId)
 
   let lastCols = 0
   let lastRows = 0
@@ -997,8 +1011,10 @@ onMounted(async () => {
 onUnmounted(() => {
   if (trackTimer !== null) clearTimeout(trackTimer)
   if (_countdownTimer !== null) clearInterval(_countdownTimer)
-  EventsOff(`terminal:output:${props.connId}`)
-  EventsOff(`terminal:closed:${props.connId}`)
+  if (boundConnId) {
+    EventsOff(`terminal:output:${boundConnId}`)
+    EventsOff(`terminal:closed:${boundConnId}`)
+  }
   resizeObserver?.disconnect()
   window.removeEventListener('blur',  onWindowBlur)
   window.removeEventListener('focus', onWindowFocus)
@@ -1021,18 +1037,23 @@ watch(
   { deep: true }
 )
 
-// 重连：通知父组件，父组件完成后新的 connId 会刷新组件
+// 重连：通知父组件；父组件就地替换 connId，组件不重建（保留历史输出）
 async function doReconnect() {
   reconnecting.value = true
   emit('reconnect')
-  // 父组件替换 connId 后组件会销毁重建，无需在此复位
-  // 超时兜底：3s 后仍未重建则还原按钮
+  // 超时兜底：3s 后仍未完成则还原按钮
   setTimeout(() => { reconnecting.value = false }, 3000)
 }
 
-watch(() => props.connId, () => {
+watch(() => props.connId, (newId, oldId) => {
   disconnected.value = false
   reconnecting.value = false
+  if (newId !== oldId && term) {
+    zmodemCancel()
+    term.write('\r\n\x1b[90m─── 已重新连接 ───\x1b[0m\r\n')
+    bindTerminalEvents(newId)
+    ResizeTerminal(newId, term.cols, term.rows).catch(() => {})
+  }
   term?.focus()
 })
 defineExpose({ focus: () => term?.focus() })

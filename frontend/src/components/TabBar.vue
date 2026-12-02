@@ -14,7 +14,7 @@
     >
       <div
         v-for="(tab, idx) in tabsStore.tabs"
-        :key="tab.connId"
+        :key="tab.tabId"
         class="tab"
         :class="{
           active:      tab.connId === tabsStore.activeConnId,

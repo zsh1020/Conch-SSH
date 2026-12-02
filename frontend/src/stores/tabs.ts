@@ -24,6 +24,7 @@ export interface SerialConnectRequest {
 }
 
 export interface Tab {
+  tabId: string                    // 稳定标识，重连换 connId 时不变（保持终端组件不重建）
   connId: string
   sessionId?: string
   label: string
@@ -63,7 +64,7 @@ export const useTabsStore = defineStore('tabs', () => {
 
   function openTab(connId: string, label: string, sessionId?: string, req?: ConnectRequest, kind: TabKind = 'ssh', serialReq?: SerialConnectRequest) {
     const color = pickColor(sessionId, label)
-    tabs.value.push({ connId, label, sessionId, status: 'connected', color, hasNewOutput: false, kind, lastConnectReq: req, lastSerialReq: serialReq })
+    tabs.value.push({ tabId: crypto.randomUUID(), connId, label, sessionId, status: 'connected', color, hasNewOutput: false, kind, lastConnectReq: req, lastSerialReq: serialReq })
     activeConnId.value = connId
   }
 
